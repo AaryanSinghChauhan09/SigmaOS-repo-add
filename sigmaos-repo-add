@@ -1,95 +1,61 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# sigmaos-repo-add - Add packages to a local repository
+# sigmaos-repo-add - Add packages to a local SigmaOS repository
 #
-# Inspired by Arch Linux repo-add (pacman-contrib)
+# SigmaOS-native implementation: copies packages into the repo dir,
+# extracts each package's .PKGINFO, converts it to pacman sync-db
+# `desc` format, and rebuilds repo.db.tar.gz (+ optional .sig).
+# No dependency on external repo tooling.
 #
 # Usage: sigmaos-repo-add [options] <package(s)>
-#
-# Options:
-#   -r, --repo <path>    Repository directory (default: /srv/repo)
-#   -d, --dbpath <path>  Package database path (default: /var/lib/pacman)
-#   -s, --sign           Sign packages with GPG key
-#   -v, --verbose        Verbose output
-#   -h, --help           Show this help
 
 set -euo pipefail
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
 CYAN='\033[0;36m'
-MAGENTA='\033[0;35m'
 RESET='\033[0m'
-BOLD='\033[1m'
 
 info()    { echo -e "${CYAN}[repo-add]${RESET} $*"; }
 success() { echo -e "${GREEN}[repo-add]${RESET} $*"; }
 warn()    { echo -e "${YELLOW}[repo-add]${RESET} $*"; }
 err()     { echo -e "${RED}[repo-add]${RESET} $*" >&2; }
 
-REPO_DIR="/srv/repo"
-DBPATH="/var/lib/pacman"
+REPO_DIR="${SIGMAOS_REPO_DIR:-/var/lib/sigmaos/repo}"
 SIGN=false
 VERBOSE=false
-PACKAGES=()
+declare -a PACKAGES=()
 
 usage() {
     cat <<'EOF'
-sigmaos-repo-add — Add packages to a local repository
+sigmaos-repo-add — Add packages to a local SigmaOS repository
 
 Usage: sigmaos-repo-add [options] <package(s)>
 
 Options:
-  -r, --repo <path>    Repository directory (default: /srv/repo)
-  -d, --dbpath <path>  Package database path (default: /var/lib/pacman)
-  -s, --sign           Sign packages with GPG key
-  -v, --verbose        Verbose output
-  -h, --help           Show this help
+  -r, --repo <dir>    Repository directory (default /var/lib/sigmaos/repo)
+  -s, --sign          GPG-sign repo.db with SIGMAOS_REPO_GPG_KEY
+  -v, --verbose       Verbose output
+  -h, --help          Show this help
 
-Examples:
-  sigmaos-repo-add /path/to/package.pkg.tar.zst
-  sigmaos-repo-add package1.pkg.tar.zst package2.pkg.tar.zst
-  sigmaos-repo-add --repo /custom/repo package.pkg.tar.zst
-  sigmaos-repo-add --sign package.pkg.tar.zst
+Environment:
+  SIGMAOS_REPO_DIR        Repository directory
+  SIGMAOS_REPO_GPG_KEY    Signing key id/fingerprint for --sign
 
-This tool adds packages to a local pacman repository,
-similar to Arch's repo-add.
+After adding, repo.db.tar.gz is regenerated from every
+*.pkg.tar.zst in the repo directory.
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        -r|--repo)
-            REPO_DIR="$2"
-            shift 2
-            ;;
-        -d|--dbpath)
-            DBPATH="$2"
-            shift 2
-            ;;
-        -s|--sign)
-            SIGN=true
-            shift
-            ;;
-        -v|--verbose)
-            VERBOSE=true
-            shift
-            ;;
-        -h|--help)
-            usage
-            exit 0
-            ;;
-        -*)
-            err "Unknown option: $1"
-            usage
-            exit 2
-            ;;
-        *)
-            PACKAGES+=("$1")
-            shift
-            ;;
+        -r|--repo)   REPO_DIR="$2"; shift 2 ;;
+        -s|--sign)   SIGN=true; shift ;;
+        -v|--verbose) VERBOSE=true; shift ;;
+        -h|--help)   usage; exit 0 ;;
+        -*)          err "Unknown option: $1"; usage; exit 2 ;;
+        *)           PACKAGES+=("$1"); shift ;;
     esac
 done
 
@@ -99,68 +65,160 @@ if [[ ${#PACKAGES[@]} -eq 0 ]]; then
     exit 2
 fi
 
-# Check if repo directory exists
+# ── .PKGINFO → sync-db desc conversion ──────────────────────────────────────
+# .PKGINFO is `key = value` lines; desc uses %FIELD% sections.
+# Emits: NAME BASE VERSION DESC URL ARCH BUILDDATE PACKAGER SIZE EPOCH
+#        LICENSE REPLACES GROUPS CONFLICTS DEPENDS OPTDEPENDS PROVIDES
+#        MAKEDEPENDS CHECKDEPENDS BACKUP
+pkginfo_to_desc() {
+    awk '
+    /^[a-z_]+ = / {
+        key = $1
+        val = substr($0, index($0, "=") + 1)
+        sub(/^ +/, "", val)
+        if (key ~ /^(depend|optdepend|makedepend|checkdepend|conflict|provides|replaces|backup|group|license|arch)$/) {
+            lists[key] = lists[key] val "\n"
+        } else {
+            scalars[key] = val
+        }
+        next
+    }
+    function emit_scalar(tag, val) { if (val != "") printf "%%%s%%\n%s\n", tag, val }
+    function emit_list(tag, val) {
+        if (val == "") return
+        n = split(val, lines, "\n")
+        printf "%%%s%%\n", tag
+        for (i = 1; i <= n; i++) if (lines[i] != "") print lines[i]
+    }
+    END {
+        emit_scalar("NAME",       scalars["pkgname"])
+        emit_scalar("BASE",       scalars["pkgbase"])
+        emit_scalar("VERSION",    scalars["pkgver"])
+        emit_scalar("DESC",       scalars["pkgdesc"])
+        emit_scalar("URL",        scalars["url"])
+        emit_list("ARCH",         lists["arch"])
+        emit_scalar("BUILDDATE",  scalars["builddate"])
+        emit_scalar("PACKAGER",   scalars["packager"])
+        emit_scalar("SIZE",       scalars["size"])
+        if (scalars["epoch"] != "" && scalars["epoch"] != "0") emit_scalar("EPOCH", scalars["epoch"])
+        emit_list("LICENSE",      lists["license"])
+        emit_list("REPLACES",     lists["replaces"])
+        emit_list("GROUPS",       lists["group"])
+        emit_list("CONFLICTS",    lists["conflict"])
+        emit_list("DEPENDS",      lists["depend"])
+        emit_list("OPTDEPENDS",   lists["optdepend"])
+        emit_list("PROVIDES",     lists["provides"])
+        emit_list("MAKEDEPENDS",  lists["makedepend"])
+        emit_list("CHECKDEPENDS", lists["checkdepend"])
+        emit_list("BACKUP",       lists["backup"])
+    }' "$1"
+}
+
+# Extract .PKGINFO from a .pkg.tar.* package into stdout.
+extract_pkginfo() {
+    local pkg="$1"
+    local tmp member
+    tmp="$(mktemp -d)"
+    # Locate .PKGINFO first — wildcard member patterns fail hard when
+    # a pattern matches nothing, so extract by exact name.
+    member="$(tar -tf "$pkg" 2>/dev/null | grep -m1 '/\?\.PKGINFO$' || true)"
+    if [[ -z "$member" ]]; then rm -rf "$tmp"; return 1; fi
+    if ! tar -xf "$pkg" -C "$tmp" "$member" 2>/dev/null; then
+        rm -rf "$tmp"
+        return 1
+    fi
+    cat "$tmp/$member"
+    rm -rf "$tmp"
+}
+
+# Rebuild repo.db.tar.gz (+ .sig when --sign) from all packages present.
+build_repo_db() {
+    local repo_dir="$1"
+    local dbfile="$repo_dir/repo.db.tar.gz"
+    local tmp staging
+    tmp="$(mktemp -d)"
+    staging="$tmp/db"
+    mkdir -p "$staging"
+
+    local count=0
+    for pkg in "$repo_dir"/*.pkg.tar.zst "$repo_dir"/*.pkg.tar.gz "$repo_dir"/*.pkg.tar.xz; do
+        [[ -f "$pkg" ]] || continue
+        local pkginfo name verrel
+        if ! pkginfo="$(extract_pkginfo "$pkg")"; then
+            warn "  skipping $(basename "$pkg"): no .PKGINFO"
+            continue
+        fi
+        name="$(printf '%s\n' "$pkginfo" | awk -F' = ' '/^pkgname = /{print $2; exit}')"
+        verrel="$(printf '%s\n' "$pkginfo" | awk -F' = ' '/^pkgver = /{print $2; exit}')"
+        if [[ -z "$name" || -z "$verrel" ]]; then
+            warn "  skipping $(basename "$pkg"): bad .PKGINFO"
+            continue
+        fi
+        mkdir -p "$staging/$name"
+        printf '%s\n' "$pkginfo" | pkginfo_to_desc /dev/stdin > "$staging/$name/desc"
+        count=$((count + 1))
+    done
+
+    if [[ $count -eq 0 ]]; then
+        warn "no valid packages found in $repo_dir"
+        rm -rf "$tmp"
+        return 1
+    fi
+
+    tar -czf "$dbfile" -C "$staging" .
+    success "repo.db.tar.gz rebuilt: $count package(s)"
+
+    if $SIGN; then
+        local key="${SIGMAOS_REPO_GPG_KEY:-}"
+        if [[ -z "$key" ]]; then
+            warn "--sign given but SIGMAOS_REPO_GPG_KEY unset; skipping signature"
+        elif gpg --batch --yes --local-user "$key" --detach-sign --armor \
+                -o "$repo_dir/repo.db.sig" "$dbfile" 2>/dev/null; then
+            success "repo.db.sig created (key $key)"
+        else
+            warn "gpg signing failed; repo.db.sig not created"
+        fi
+    fi
+    rm -rf "$tmp"
+}
+
+# ── main ────────────────────────────────────────────────────────────────────
 if [[ ! -d "$REPO_DIR" ]]; then
     warn "Repository directory does not exist: $REPO_DIR"
-    read -p "Create it? [y/N] " -n 1 -r
-    echo ""
-    if [[ $REPLY =~ ^[Yy]$ ]]; then
-        sudo mkdir -p "$REPO_DIR"
-        sudo chown "$USER:$USER" "$REPO_DIR"
+    if [[ -w "$(dirname "$REPO_DIR")" || -d "$REPO_DIR" ]]; then
+        mkdir -p "$REPO_DIR"
     else
-        err "Repository directory required"
+        err "Cannot create $REPO_DIR (need write access)"
         exit 1
     fi
 fi
 
-# Check if repo-add tools are available
-if ! command -v repo-add >/dev/null 2>&1; then
-    err "repo-add not found"
-    err "Install with: sudo pacman -S pacman-contrib"
-    exit 1
-fi
-
-# Process packages
 info "Adding ${#PACKAGES[@]} package(s) to repository: $REPO_DIR"
 echo ""
 
+added=0
 for pkg in "${PACKAGES[@]}"; do
     if [[ ! -f "$pkg" ]]; then
         err "Package not found: $pkg"
         continue
     fi
-
-    pkg_name=$(basename "$pkg")
-    info "Adding: $pkg_name"
-
-    if [[ "$SIGN" == true ]]; then
-        # Sign package if requested
-        if command -v gpg >/dev/null 2>&1; then
-            info "  Signing package..."
-            # In real implementation: gpg --detach-sign --armor "$pkg"
-        fi
-    fi
-
-    # Add to repository
-    if repo-add "$REPO_DIR" "$pkg" 2>/dev/null; then
-        success "  Added: $pkg_name"
-    else
-        # Fallback: manual copy and database update
-        warn "  repo-add failed, using manual method..."
-        cp "$pkg" "$REPO_DIR/"
-        success "  Copied: $pkg_name"
-    fi
-
+    pkg_name="$(basename "$pkg")"
     if [[ "$VERBOSE" == true ]]; then
-        info "  Package: $(basename "$pkg")"
-        info "  Size: $(du -h "$pkg" | cut -f1)"
+        info "  $(basename "$pkg") ($(du -h "$pkg" | cut -f1))"
     fi
+    cp "$pkg" "$REPO_DIR/$pkg_name"
+    success "  Added: $pkg_name"
+    added=$((added + 1))
 done
 
 echo ""
+if [[ $added -gt 0 ]]; then
+    build_repo_db "$REPO_DIR" || true
+fi
+
 success "Repository updated: $REPO_DIR"
-info "Repository database: $REPO_DIR/repo.db"
-info "To use this repository, add to /etc/pacman.conf:"
+info "Database: $REPO_DIR/repo.db.tar.gz"
+info "To use this repository, add to pacman.conf:"
 echo ""
 echo "  [local]"
 echo "  SigLevel = Optional TrustAll"
