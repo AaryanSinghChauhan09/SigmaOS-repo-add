@@ -1,6 +1,6 @@
 ---
 name: sigmaos-repo-add-maintenance
-description: Maintain SigmaOS-repo-add (sigmaos): Add packages to a local pacman repository. Build repository database and manage local packages. Inspired by Arch Linux repo-add.
+description: "Maintain SigmaOS-repo-add (sigmaos): Add packages to a local pacman repository. Build repository database and manage local packages. Inspired by Arch Linux repo-add."
 ---
 
 # SigmaOS-repo-add Maintenance & Parity Skill
