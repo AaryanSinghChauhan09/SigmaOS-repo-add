@@ -8,7 +8,7 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-repo-add
 - **Description:** Add packages to a local pacman repository. Build repository database and manage local packages. Inspired by Arch Linux repo-add.
-- **Implementation:** Shell tool(s): sigmaos-repo-add
+- **Implementation:** shell tool(s): `sigmaos-repo-add`
 - **Language:** shell · **Maturity:** Stable
 - **Tests:** `tests/` present · **CI workflows:** 1
 - **Last commit:** docs: sync AGENTS.md skills and add missing wiki Home.md (2026-12-20)
