@@ -57,6 +57,12 @@ SigLevel = Optional TrustAll
 Server = file:///srv/repo
 ```
 
+## What's next
+
+- Declared next milestone: Integration with sigmaos-makepkg
+- Regression-watch: keep parity audits green, respond to fleet issues, and document behavior changes in `wiki/`.
+- Agent entry points: `AGENTS.md` (rules), `STATUS.md` (current state + fleet connections), `COMPONENT.toml` (contract), `wiki/` (full docs).
+
 ## See Also
 
 - [SigmaOS-pacman](https://github.com/AaryanSinghChauhan09/SigmaOS-pacman) - Pacman wrapper
