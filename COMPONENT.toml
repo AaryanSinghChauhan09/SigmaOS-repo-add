@@ -3,7 +3,7 @@
 # ---
 
 [component]
-name = "sigmaos-repo-add"
+name = "SigmaOS-repo-add"
 kind = "package_manager"
 version = "0.1.0"
 format = "bash"
