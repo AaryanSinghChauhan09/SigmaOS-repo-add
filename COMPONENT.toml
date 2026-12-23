@@ -8,6 +8,7 @@ kind = "package_manager"
 version = "0.1.0"
 format = "bash"
 id = "sigmaos-repo-add"
+language = "shell"
 license = "GPL-3.0-or-later"
 description = "Add packages to a local pacman repository. Build repository database and manage local packages. Inspired by Arch Linux repo-add."
 
